@@ -33,6 +33,25 @@ cd ZoomRecovery
 ./zoomrecovery
 ```
 
+## Development Setup
+
+This repository is a single Bash script, so there are no package dependencies to install.
+
+### Validate the app flow on Linux (dev harness)
+
+`zoomrecovery` is designed for macOS and depends on commands such as `networksetup`, `chflags`, and `open`. If you are developing on Linux, use the local harness to validate script behavior end-to-end with mocked macOS commands:
+
+```bash
+chmod +x scripts/dev-harness.sh
+./scripts/dev-harness.sh /opt/cursor/artifacts/zoomrecovery_dev_harness.log
+```
+
+The harness verifies that:
+
+- `zoomrecovery --version` exits successfully
+- `zoomrecovery` reaches `[✔] Zoom recovery complete.`
+- target test files under `~/Library/Application Support/zoom.us/data/` are wiped to zero bytes
+
 ## Usage
 
 ### Basic (Zoom Data Cleanup Only)
