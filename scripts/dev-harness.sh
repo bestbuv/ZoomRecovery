@@ -17,93 +17,74 @@ LOG_PATH="${1:-$HARNESS_ROOT/zoomrecovery_dev_harness.log}"
 rm -rf "$HARNESS_ROOT"
 mkdir -p "$MOCKBIN"
 
-cat > "$MOCKBIN/sudo" <<'EOF'
+cat > "$MOCKBIN/uname" <<'EOF'
 #!/usr/bin/env bash
-echo "mock sudo: intentional failure for partial mode" >&2
-exit 1
-EOF
-
-cat > "$MOCKBIN/stat" <<'EOF'
-#!/usr/bin/env bash
-if [[ "$1" == "-f" && "$2" == "%Su" && "$3" == "/dev/console" ]]; then
-  echo "${USER:-ubuntu}"
+if [[ "${1:-}" == "-s" ]]; then
+  echo "Darwin"
   exit 0
 fi
-if [[ "$1" == "-f" && "$2" == "%Lp" ]]; then
-  echo 644
-  exit 0
-fi
-/usr/bin/stat "$@"
-EOF
-
-cat > "$MOCKBIN/networksetup" <<'EOF'
-#!/usr/bin/env bash
-if [[ "$1" == "-listallhardwareports" ]]; then
-  cat <<'OUT'
-Hardware Port: Wi-Fi
-Device: en0
-Ethernet Address: 02:00:00:00:00:00
-OUT
-  exit 0
-fi
-if [[ "$1" == "-setdhcp" || "$1" == "-setairportpower" ]]; then
-  exit 0
-fi
-exit 0
-EOF
-
-cat > "$MOCKBIN/open" <<'EOF'
-#!/usr/bin/env bash
-echo "mock open: $*"
-exit 0
-EOF
-
-cat > "$MOCKBIN/pkill" <<'EOF'
-#!/usr/bin/env bash
-exit 0
+/usr/bin/uname "$@"
 EOF
 
 chmod +x "$MOCKBIN/"*
 
-ZOOMDATA="$HOME/Library/Application Support/zoom.us/data"
-mkdir -p "$ZOOMDATA"
-ENC_FILE="$ZOOMDATA/harness_test.enc.db"
-INI_FILE="$ZOOMDATA/viper.ini"
-printf '%s\n' "dummy database content" > "$ENC_FILE"
-printf '%s\n' "dummy config content" > "$INI_FILE"
+# Create fixture files/directories that the script should remove.
+FIXTURE_DIR="$HOME/Library/Application Support/zoom.us"
+FIXTURE_PREF="$HOME/Library/Preferences/us.zoom.xos.plist"
+FIXTURE_LOG_DIR="$HOME/Library/Logs/zoom.us"
+mkdir -p "$FIXTURE_DIR" "$(dirname "$FIXTURE_PREF")" "$FIXTURE_LOG_DIR"
+printf '%s\n' "dummy zoom state" > "$FIXTURE_DIR/state.db"
+printf '%s\n' "dummy pref data" > "$FIXTURE_PREF"
+printf '%s\n' "dummy log data" > "$FIXTURE_LOG_DIR/zoom.log"
 
-HARNESS_ENV=(env "PATH=$MOCKBIN:$PATH" "SUDO_USER=${USER}" "USER=${USER}")
+HARNESS_ENV=(env "PATH=$MOCKBIN:$PATH" "USER=${USER}")
 
 set +e
-VERSION_OUTPUT="$("${HARNESS_ENV[@]}" bash "$APP_PATH" --version 2>&1)"
-VERSION_STATUS=$?
-RUN_OUTPUT="$("${HARNESS_ENV[@]}" bash "$APP_PATH" 2>&1)"
+HELP_OUTPUT="$("${HARNESS_ENV[@]}" bash "$APP_PATH" --help 2>&1)"
+HELP_STATUS=$?
+RUN_OUTPUT="$("${HARNESS_ENV[@]}" bash "$APP_PATH" --yes --no-backup --keep-keychain --no-relaunch 2>&1)"
 RUN_STATUS=$?
 set -e
 
-ENC_SIZE=$(wc -c < "$ENC_FILE")
-INI_SIZE=$(wc -c < "$INI_FILE")
+SCRIPT_LOG_PATH="$(grep -Eo '/tmp/zoomrecovery-[0-9]{8}-[0-9]{6}\.log' <<<"$RUN_OUTPUT" | head -n 1 || true)"
+SCRIPT_LOG_EXISTS=0
+if [[ -n "$SCRIPT_LOG_PATH" && -f "$SCRIPT_LOG_PATH" ]]; then
+  SCRIPT_LOG_EXISTS=1
+fi
+
+FIXTURE_DIR_EXISTS=0
+FIXTURE_PREF_EXISTS=0
+FIXTURE_LOG_DIR_EXISTS=0
+[[ -e "$FIXTURE_DIR" ]] && FIXTURE_DIR_EXISTS=1
+[[ -e "$FIXTURE_PREF" ]] && FIXTURE_PREF_EXISTS=1
+[[ -e "$FIXTURE_LOG_DIR" ]] && FIXTURE_LOG_DIR_EXISTS=1
 
 mkdir -p "$(dirname "$LOG_PATH")"
 cat > "$LOG_PATH" <<EOF
-### zoomrecovery --version
-EXIT_CODE: $VERSION_STATUS
-$VERSION_OUTPUT
+### zoomrecovery --help
+EXIT_CODE: $HELP_STATUS
+$HELP_OUTPUT
 
 ### zoomrecovery (mocked macOS harness)
 EXIT_CODE: $RUN_STATUS
 $RUN_OUTPUT
 
-POST_WIPE_SIZES: harness_test.enc.db=$ENC_SIZE, viper.ini=$INI_SIZE
+SCRIPT_LOG_PATH: ${SCRIPT_LOG_PATH:-<missing>}
+SCRIPT_LOG_EXISTS: $SCRIPT_LOG_EXISTS
+POST_CLEANUP_EXISTS:
+  - $FIXTURE_DIR => $FIXTURE_DIR_EXISTS
+  - $FIXTURE_PREF => $FIXTURE_PREF_EXISTS
+  - $FIXTURE_LOG_DIR => $FIXTURE_LOG_DIR_EXISTS
 EOF
 
 echo "[*] Harness log written to: $LOG_PATH"
-echo "[*] Version exit code: $VERSION_STATUS"
+echo "[*] Help exit code: $HELP_STATUS"
 echo "[*] Run exit code: $RUN_STATUS"
-echo "[*] Post wipe sizes: harness_test.enc.db=$ENC_SIZE, viper.ini=$INI_SIZE"
+echo "[*] Script log exists: $SCRIPT_LOG_EXISTS"
+echo "[*] Fixture exists after run: dir=$FIXTURE_DIR_EXISTS pref=$FIXTURE_PREF_EXISTS log_dir=$FIXTURE_LOG_DIR_EXISTS"
 
-if [[ $VERSION_STATUS -ne 0 ]]; then
-  echo "[!] Version command failed in harness run" >&2
+if [[ $HELP_STATUS -ne 0 ]]; then
+  echo "[!] Help command failed in harness run" >&2
   exit 1
 fi
 
@@ -112,13 +93,23 @@ if [[ $RUN_STATUS -ne 0 ]]; then
   exit 1
 fi
 
-if ! grep -Fq "[✔] Zoom recovery complete." <<< "$RUN_OUTPUT"; then
-  echo "[!] Missing completion marker in harness run output" >&2
+if ! grep -Fq "Starting Zoom Recovery for" <<< "$RUN_OUTPUT"; then
+  echo "[!] Missing startup marker in run output" >&2
   exit 1
 fi
 
-if [[ $ENC_SIZE -ne 0 || $INI_SIZE -ne 0 ]]; then
-  echo "[!] Expected wiped files to be zero bytes" >&2
+if ! grep -Fq "[ OK ] Done." <<< "$RUN_OUTPUT"; then
+  echo "[!] Missing successful completion marker in run output" >&2
+  exit 1
+fi
+
+if [[ $SCRIPT_LOG_EXISTS -ne 1 ]]; then
+  echo "[!] Script did not create its own log file as expected" >&2
+  exit 1
+fi
+
+if [[ $FIXTURE_DIR_EXISTS -ne 0 || $FIXTURE_PREF_EXISTS -ne 0 || $FIXTURE_LOG_DIR_EXISTS -ne 0 ]]; then
+  echo "[!] Expected fixture Zoom paths to be removed" >&2
   exit 1
 fi
 

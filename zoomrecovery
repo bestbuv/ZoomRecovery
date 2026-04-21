@@ -1,203 +1,326 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# =============================================================================
+# zoomrecovery.sh
+# macOS utility that resolves Zoom Error 1132 (and similar sign-in blocks) by
+# performing a safe, targeted cleanup of Zoom's per-user state, unloading its
+# launch agents, removing keychain entries, and relaunching the application.
+#
+# Usage:
+#   ./zoomrecovery.sh [--dry-run] [--yes] [--keep-keychain] [--no-relaunch]
+#                     [--no-backup] [--verbose]
+#
+# Exit codes:
+#   0  success
+#   1  unsupported platform
+#   2  user aborted
+#   3  pre-flight check failed
+#   4  cleanup step failed
+# =============================================================================
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 077
 
-# Determine the intended user and home dir even when running via sudo
-TARGET_USER="${SUDO_USER:-$USER}"
-CONSOLE_USER="$(stat -f %Su /dev/console)"
-TARGET_HOME="$(eval echo "~${TARGET_USER}")"
-export TARGET_USER TARGET_HOME
+# ---------- Defaults / CLI flags ---------------------------------------------
+DRY_RUN=0
+ASSUME_YES=0
+CLEAN_KEYCHAIN=1
+RELAUNCH=1
+MAKE_BACKUP=1
+VERBOSE=0
+TS="$(date +%Y%m%d-%H%M%S)"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+LOG_FILE="$TMP_BASE/zoomrecovery-$TS.log"
+BACKUP_DIR="$TMP_BASE/zoomrecovery-backup-$TS"
+SCRIPT_NAME="$(basename "$0")"
 
-# Fallback to the console session user if TARGET_HOME is empty or invalid
-if [ -z "${TARGET_HOME:-}" ] || [ ! -d "${TARGET_HOME}" ]; then
-  TARGET_USER="${CONSOLE_USER}"
-  TARGET_HOME="$(eval echo "~${CONSOLE_USER}")"
-fi
-
-# Handle --version flag
-VERSION="VERSION_PLACEHOLDER"
-if [[ "$1" == "--version" || "$1" == "-v" ]]; then
-  echo "zoomrecovery $VERSION"
-  exit 0
-fi
-
-# Escalate to root if needed
-if [[ $EUID -ne 0 ]]; then
-  if sudo -E -- "$0" "$@"; then
-    exit 0
-  fi
-  echo "[!] sudo failed; continuing with partial functionality (Zoom data cleanup)…"
-  PARTIAL_MODE=true
+# ---------- Colors (only when attached to a TTY) -----------------------------
+if [[ -t 1 ]]; then
+    C_RED=$'\033[0;31m'; C_GRN=$'\033[0;32m'; C_YLW=$'\033[0;33m'
+    C_BLU=$'\033[0;34m'; C_DIM=$'\033[2m';    C_RST=$'\033[0m'
 else
-  PARTIAL_MODE=false
+    C_RED=""; C_GRN=""; C_YLW=""; C_BLU=""; C_DIM=""; C_RST=""
 fi
 
-# Detect Wi-Fi interface
-WIFI_INTERFACE=$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{getline; print $2}')
-if [[ -z "$WIFI_INTERFACE" ]]; then
-  echo "[!] Could not detect a Wi-Fi interface. Exiting."
-  exit 1
-else
-  echo "[*] Detected Wi-Fi interface: $WIFI_INTERFACE"
-fi
+# Ensure log file exists before any log call.
+: > "$LOG_FILE" 2>/dev/null || LOG_FILE=/dev/null
 
-# Close Zoom if open — hard kill all Zoom processes including helpers
-pkill -9 -f zoom 2>/dev/null || true
-sleep 2
+_log()  { printf '%s\n' "$*" >>"$LOG_FILE"; }
+log()   { printf '%s[%s]%s %s\n'   "$C_BLU" "$(date +%H:%M:%S)" "$C_RST" "$*"; _log "[$(date +%H:%M:%S)] $*"; }
+warn()  { printf '%s[WARN]%s %s\n' "$C_YLW" "$C_RST" "$*" >&2; _log "[WARN] $*"; }
+error() { printf '%s[ERR ]%s %s\n' "$C_RED" "$C_RST" "$*" >&2; _log "[ERR ] $*"; }
+ok()    { printf '%s[ OK ]%s %s\n' "$C_GRN" "$C_RST" "$*"; _log "[ OK ] $*"; }
+dbg()   { (( VERBOSE )) && printf '%s[dbg ] %s%s\n' "$C_DIM" "$*" "$C_RST" >&2; _log "[dbg ] $*"; }
 
-# Helper: renew DHCP on an interface
-renew_dhcp() {
-  local ifc="$1"
-  networksetup -setdhcp "$ifc" >/dev/null 2>&1 || true
-  ipconfig set "$ifc" DHCP >/dev/null 2>&1 || true
+# ---------- Argument parsing -------------------------------------------------
+usage() {
+cat <<EOF
+Usage: $SCRIPT_NAME [options]
+
+Options:
+  --dry-run         Show what would happen; change nothing.
+  -y, --yes         Do not prompt for confirmation.
+  --keep-keychain   Do NOT remove Zoom entries from the login keychain.
+  --no-relaunch     Do not re-open Zoom after cleanup.
+  --no-backup       Skip creating a backup of removed files (faster, riskier).
+  -v, --verbose     Print debug output.
+  -h, --help        Show this help.
+EOF
 }
 
-# Helper: generate a valid locally-administered random MAC address
-random_mac() {
-  local suffix
-  suffix=$(openssl rand -hex 5 | sed 's/\(..\)/\1:/g; s/:$//')
-  echo "02:$suffix"
-}
-
-# ── MAC Spoofing ─────────────────────────────────────────────────────────────
-if [[ "$PARTIAL_MODE" = false ]]; then
-  echo "[*] Detecting active interfaces..."
-
-  # Active set via SystemConfiguration
-  ACTIVE_IFACES=($(scutil --nwi 2>/dev/null \
-    | awk '/Network interfaces in use:/{for(i=5;i<=NF;i++)print $i}' \
-    | tr ' ' '\n' | sort -u))
-
-  # Fallback: interfaces reporting status active with an ether addr
-  if [[ ${#ACTIVE_IFACES[@]} -eq 0 ]]; then
-    while read -r ifc; do
-      if ifconfig "$ifc" 2>/dev/null | grep -q "status: active" \
-        && ifconfig "$ifc" | awk '/ether/ {found=1} END{exit !found}'; then
-        ACTIVE_IFACES+=("$ifc")
-      fi
-    done < <(ifconfig -l | tr ' ' '\n')
-  fi
-
-  # Filter out virtual/loopback/tunnels
-  FILTERED_IFACES=()
-  for iface in "${ACTIVE_IFACES[@]}"; do
-    if [[ "$iface" == lo* || "$iface" == awdl* || "$iface" == utun* \
-       || "$iface" == llw* || "$iface" == bridge* || "$iface" == ap* \
-       || "$iface" == gif* || "$iface" == stf* ]]; then
-      echo "[*] Skipping virtual/loopback interface: $iface"
-      continue
-    fi
-    FILTERED_IFACES+=("$iface")
-  done
-
-  if [[ ${#FILTERED_IFACES[@]} -eq 0 ]]; then
-    echo "[!] No active physical interfaces detected; skipping MAC spoofing"
-  else
-    echo "[*] Active physical interfaces: ${FILTERED_IFACES[*]}"
-
-    for iface in "${FILTERED_IFACES[@]}"; do
-      CURRENT_MAC=$(ifconfig "$iface" 2>/dev/null | awk '/ether/ {print $2}')
-      if [[ -z "$CURRENT_MAC" ]]; then
-        echo "[*] Skipping $iface: no MAC address"
-        continue
-      fi
-      echo "[*] $iface is spoofable (Current MAC: $CURRENT_MAC)"
-
-      # Check if this is a Wi-Fi interface
-      IS_WIFI=false
-      if networksetup -listallhardwareports 2>/dev/null | awk -v ifc="$iface" '
-          $0 ~ /^Hardware Port: Wi-Fi$/ {wifi=1}
-          wifi && $0 ~ /^Device: / {dev=$2; if (dev==ifc) {print "yes"; exit}}
-        ' | grep -q yes; then
-        IS_WIFI=true
-      fi
-
-      # Power down the interface before changing MAC
-      if $IS_WIFI; then
-        echo "[*] Detected Wi-Fi interface ($iface); powering off Wi-Fi to change MAC"
-        networksetup -setairportpower "Wi-Fi" off >/dev/null 2>&1 || ifconfig "$iface" down || true
-      else
-        ifconfig "$iface" down || true
-      fi
-
-      # Spoof the MAC
-      NEW_MAC=$(random_mac)
-      echo "[*] Trying manual spoof: $NEW_MAC on $iface"
-      if ifconfig "$iface" ether "$NEW_MAC"; then
-        echo "[✔] Spoofed $iface → $NEW_MAC"
-        changed=true
-      else
-        echo "[✘] MAC spoof failed on $iface"
-        changed=false
-      fi
-
-      # Bring interface back up and renew DHCP
-      if [[ "$changed" == true ]]; then
-        if $IS_WIFI; then
-          echo "[*] Re-enabling Wi-Fi"
-          networksetup -setairportpower "Wi-Fi" on >/dev/null 2>&1 || ifconfig "$iface" up || true
-        else
-          ifconfig "$iface" up || true
-        fi
-        sleep 1
-        echo "[*] Renewing DHCP on $iface"
-        renew_dhcp "$iface"
-        sleep 1
-      else
-        ifconfig "$iface" up >/dev/null 2>&1 || true
-      fi
-    done
-  fi
-fi
-
-# ── Zoom Data Wipe ───────────────────────────────────────────────────────────
-echo "Acting on user: $TARGET_USER"
-
-ZOOMDATA="${TARGET_HOME}/Library/Application Support/zoom.us/data"
-FILES=("*.enc.db" "viper.ini")
-
-# Enable nullglob so unmatched globs expand to nothing
-shopt -s nullglob
-
-for file in "${FILES[@]}"; do
-  for match in "$ZOOMDATA"/$file; do
-    if [ -f "$match" ]; then
-
-      # Check for immutable flag
-      IMMUTABLE=false
-      if ls -lO "$match" 2>/dev/null | awk '{print $5}' | grep -qw "uchg"; then
-        echo "[*] $match is locked (uchg); temporarily unlocking..."
-        chflags nouchg "$match"
-        IMMUTABLE=true
-      fi
-
-      # Save and fix permissions if not writable
-      ORIGINAL_PERMS=$(stat -f "%Lp" "$match")
-      if [ ! -w "$match" ]; then
-        echo "[*] $match is not writable (perms: $ORIGINAL_PERMS); temporarily fixing..."
-        chmod u+w "$match"
-      fi
-
-      # Wipe the file
-      : > "$match"
-      echo "[✔] Wiped $match"
-
-      # Restore permissions
-      chmod "$ORIGINAL_PERMS" "$match"
-
-      # Re-apply immutable flag if it was set
-      if $IMMUTABLE; then
-        chflags uchg "$match"
-        echo "[*] Re-applied lock on $match"
-      fi
-
-    fi
-  done
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)        DRY_RUN=1 ;;
+        -y|--yes)         ASSUME_YES=1 ;;
+        --keep-keychain)  CLEAN_KEYCHAIN=0 ;;
+        --no-relaunch)    RELAUNCH=0 ;;
+        --no-backup)      MAKE_BACKUP=0 ;;
+        -v|--verbose)     VERBOSE=1 ;;
+        -h|--help)        usage; exit 0 ;;
+        --)               shift; break ;;
+        -*) error "Unknown option: $1"; usage >&2; exit 3 ;;
+        *)  error "Unexpected argument: $1"; usage >&2; exit 3 ;;
+    esac
+    shift
 done
 
-# Restore default globbing behavior
-shopt -u nullglob
+# ---------- Pre-flight -------------------------------------------------------
+[[ "$(uname -s)" == "Darwin" ]] || { error "macOS only. Detected: $(uname -s)"; exit 1; }
+[[ "$(id -u)" -ne 0 ]]          || { error "Do NOT run as root; run as the affected user so the correct \$HOME is cleaned."; exit 3; }
+[[ -n "${HOME:-}" && -d "$HOME" ]] || { error "\$HOME missing/invalid. Aborting."; exit 3; }
 
-# ── Reopen Zoom ──────────────────────────────────────────────────────────────
-echo "[*] Opening Zoom..."
-open -a "zoom.us"
+UID_CUR="$(id -u)"
+USER_CUR="$(id -un)"
 
-echo "[✔] Zoom recovery complete."
+log "Script:      $SCRIPT_NAME ($TS)"
+log "User:        $USER_CUR (uid=$UID_CUR)"
+log "Log file:    $LOG_FILE"
+(( MAKE_BACKUP )) && log "Backup dir:  $BACKUP_DIR" || log "Backup:      disabled"
+(( DRY_RUN ))    && warn "Dry-run mode: no changes will be made."
+
+# ---------- Target paths (user-scope only) -----------------------------------
+ZOOM_PATHS=(
+    "$HOME/Library/Application Support/zoom.us"
+    "$HOME/Library/Application Support/ZoomUsPlugIn"
+    "$HOME/Library/Caches/us.zoom.xos"
+    "$HOME/Library/Caches/ZoomPhone"
+    "$HOME/Library/Cookies/us.zoom.xos.binarycookies"
+    "$HOME/Library/Group Containers/BJ4HAAB9B3.ZoomClient3rd"
+    "$HOME/Library/HTTPStorages/us.zoom.xos"
+    "$HOME/Library/HTTPStorages/us.zoom.xos.binarycookies"
+    "$HOME/Library/Internet Plug-Ins/ZoomUsPlugIn.plugin"
+    "$HOME/Library/LaunchAgents/us.zoom.ZoomDaemon.plist"
+    "$HOME/Library/Logs/zoom.us"
+    "$HOME/Library/Preferences/ZoomChat.plist"
+    "$HOME/Library/Preferences/us.zoom.xos.Hotkey.plist"
+    "$HOME/Library/Preferences/us.zoom.xos.plist"
+    "$HOME/Library/Saved Application State/us.zoom.xos.savedState"
+    "$HOME/Library/WebKit/us.zoom.xos"
+)
+
+# Paths we must NEVER delete, even if passed in.
+FORBIDDEN_PATHS=(
+    "" "/" "$HOME" "$HOME/" "$HOME/Library" "$HOME/Library/"
+    "$HOME/Library/Application Support" "$HOME/Library/Application Support/"
+    "$HOME/Library/Preferences"         "$HOME/Library/Preferences/"
+    "$HOME/Library/Caches"              "$HOME/Library/Caches/"
+    "$HOME/Library/LaunchAgents"        "$HOME/Library/LaunchAgents/"
+)
+
+# ---------- Confirmation -----------------------------------------------------
+if (( ! ASSUME_YES )) && (( ! DRY_RUN )); then
+    printf '%sThis will force-quit Zoom and DELETE the following user-scope data:%s\n' "$C_YLW" "$C_RST"
+    printf '  - %s\n' "${ZOOM_PATHS[@]}"
+    (( CLEAN_KEYCHAIN )) && printf '  - Zoom-related items in the login keychain\n'
+    (( MAKE_BACKUP )) && printf '\nA backup copy will be written to: %s\n' "$BACKUP_DIR"
+    printf '\n'
+    read -r -p "Proceed? [y/N] " reply || true
+    [[ "${reply:-}" =~ ^[Yy]([Ee][Ss])?$ ]] || { warn "Aborted by user."; exit 2; }
+fi
+
+if (( ! DRY_RUN )) && (( MAKE_BACKUP )); then
+    mkdir -p "$BACKUP_DIR"
+fi
+
+# ---------- Helpers ----------------------------------------------------------
+run() {
+    # Echo command in a copy-paste-safe form, then execute (unless dry-run).
+    local cmdline
+    cmdline="$(printf '%q ' "$@")"
+    dbg "\$ $cmdline"
+    _log "\$ $cmdline"
+    (( DRY_RUN )) || "$@"
+}
+
+is_forbidden() {
+    local p="$1" f
+    for f in "${FORBIDDEN_PATHS[@]}"; do
+        [[ "$p" == "$f" ]] && return 0
+    done
+    return 1
+}
+
+safe_remove() {
+    local target="$1"
+
+    if is_forbidden "$target"; then
+        error "Refusing to remove protected path: '$target'"
+        return 1
+    fi
+
+    if [[ ! -e "$target" && ! -L "$target" ]]; then
+        dbg "Skip (missing): $target"
+        return 0
+    fi
+
+    # Ensure target is under $HOME to avoid catastrophic mistakes.
+    case "$target" in
+        "$HOME"/*) : ;;
+        *) error "Refusing to remove path outside \$HOME: '$target'"; return 1 ;;
+    esac
+
+    if (( MAKE_BACKUP )); then
+        local rel dest
+        rel="${target#"$HOME"/}"
+        dest="$BACKUP_DIR/$rel"
+        run mkdir -p "$(dirname "$dest")"
+        # Use ditto on macOS: preserves ACLs, xattrs, resource forks.
+        if ! run /usr/bin/ditto "$target" "$dest"; then
+            warn "Backup failed; refusing to remove: $target"
+            return 1
+        fi
+    fi
+
+    run /bin/rm -rf -- "$target"
+    ok "Removed: $target"
+}
+
+quit_zoom() {
+    log "Stopping Zoom processes..."
+
+    # 1) Graceful AppleScript quit.
+    if pgrep -u "$UID_CUR" -xq 'zoom.us' 2>/dev/null; then
+        /usr/bin/osascript -e 'tell application "zoom.us" to quit' 2>/dev/null || true
+    fi
+
+    # Wait briefly for graceful shutdown.
+    local i
+    for i in 1 2 3 4 5; do
+        pgrep -u "$UID_CUR" -f '/Applications/zoom.us.app/' >/dev/null 2>&1 || break
+        sleep 1
+    done
+
+    # 2) SIGTERM sweep for anything under the Zoom bundle (current user only).
+    if pgrep -u "$UID_CUR" -f '/Applications/zoom.us.app/' >/dev/null 2>&1; then
+        run /usr/bin/pkill -u "$UID_CUR" -f '/Applications/zoom.us.app/' || true
+        sleep 2
+    fi
+
+    # 3) SIGKILL stragglers.
+    if pgrep -u "$UID_CUR" -f '/Applications/zoom.us.app/' >/dev/null 2>&1; then
+        warn "Stragglers remain; sending SIGKILL."
+        run /usr/bin/pkill -9 -u "$UID_CUR" -f '/Applications/zoom.us.app/' || true
+    fi
+
+    # 4) Unload the LaunchAgent before its plist is deleted.
+    local agent_label="us.zoom.ZoomDaemon"
+    local agent_plist="$HOME/Library/LaunchAgents/$agent_label.plist"
+    if [[ -e "$agent_plist" ]]; then
+        /bin/launchctl bootout "gui/$UID_CUR/$agent_label" 2>/dev/null \
+            || /bin/launchctl unload "$agent_plist" 2>/dev/null \
+            || true
+    fi
+
+    ok "Zoom processes stopped."
+}
+
+clean_keychain() {
+    (( CLEAN_KEYCHAIN )) || { log "Skipping keychain cleanup (per flag)."; return 0; }
+    log "Cleaning Zoom entries from the login keychain..."
+
+    local svc removed=0
+    local generic_services=(
+        "us.zoom.xos"
+        "us.zoom.xos.ZoomAutoUpdater"
+        "ZoomChat"
+        "ZoomClient"
+        "ZoomPhone"
+        "Zoom SafeDriving"
+    )
+    local internet_hosts=(
+        "zoom.us"
+    )
+
+    if (( DRY_RUN )); then
+        for svc in "${generic_services[@]}"; do dbg "would: security delete-generic-password -s '$svc'"; done
+        for svc in "${internet_hosts[@]}";   do dbg "would: security delete-internet-password -s '$svc'"; done
+    else
+        for svc in "${generic_services[@]}"; do
+            while /usr/bin/security delete-generic-password -s "$svc" >/dev/null 2>&1; do
+                removed=$((removed + 1))
+            done
+        done
+        for svc in "${internet_hosts[@]}"; do
+            while /usr/bin/security delete-internet-password -s "$svc" >/dev/null 2>&1; do
+                removed=$((removed + 1))
+            done
+        done
+    fi
+
+    ok "Keychain cleanup complete (removed $removed item(s))."
+}
+
+relaunch_zoom() {
+    (( RELAUNCH )) || { log "Skipping relaunch (per flag)."; return 0; }
+    local app="/Applications/zoom.us.app"
+    if [[ ! -d "$app" ]]; then
+        warn "Zoom not installed at $app -- cannot relaunch."
+        return 0
+    fi
+    log "Relaunching Zoom..."
+    run /usr/bin/open -a "$app"
+    ok "Zoom relaunched."
+}
+
+# ---------- Traps ------------------------------------------------------------
+on_error() {
+    local ec=$? line="$1"
+    error "Failure on line $line (exit $ec). See log: $LOG_FILE"
+    exit 4
+}
+on_interrupt() {
+    echo
+    warn "Interrupted. See log: $LOG_FILE"
+    exit 2
+}
+trap 'on_error $LINENO' ERR
+trap on_interrupt INT TERM
+
+# ---------- Main -------------------------------------------------------------
+log "Starting Zoom Recovery for $USER_CUR"
+quit_zoom
+
+log "Removing Zoom user data..."
+failed=0
+for path in "${ZOOM_PATHS[@]}"; do
+    if ! safe_remove "$path"; then
+        warn "Could not remove: $path"
+        failed=$((failed + 1))
+    fi
+done
+
+clean_keychain
+relaunch_zoom
+
+trap - ERR
+if (( failed > 0 )); then
+    warn "$failed path(s) could not be removed. Review the log: $LOG_FILE"
+fi
+if (( MAKE_BACKUP )) && (( ! DRY_RUN )); then
+    ok "Done. Backup of removed files: $BACKUP_DIR"
+else
+    ok "Done."
+fi
+log "If Error 1132 persists, the block may be tied to hardware/MAC --"
+log "try a different network, change your MAC address, or contact Zoom Trust & Safety."
+exit 0
